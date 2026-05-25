@@ -186,6 +186,23 @@ table.data td.code { font-family: ui-monospace, SFMono-Regular, monospace; text-
 .month-cell { text-align: center; min-width: 36px; }
 .programacion-row td { white-space: nowrap; }
 
+/* Grilla con columnas sticky-left para Programacion/Resultados */
+.grid-scroll { overflow: auto; max-height: calc(100vh - 280px); border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-elev); }
+.month-grid { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; }
+.month-grid th, .month-grid td { padding: 8px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; text-align: left; background: var(--bg-elev); }
+.month-grid thead th { background: var(--bg-soft); color: var(--text-soft); font-size: 12px; text-transform: uppercase; letter-spacing: 0.03em; position: sticky; top: 0; z-index: 3; font-weight: 600; }
+.month-grid tbody tr:hover td { background: var(--bg-soft); }
+.month-grid .clickable { cursor: pointer; color: var(--accent); }
+.month-grid .clickable:hover { text-decoration: underline; }
+.month-grid .sticky-1 { position: sticky; left: 0; z-index: 2; }
+.month-grid .sticky-2 { position: sticky; left: 140px; z-index: 2; }
+.month-grid .sticky-3 { position: sticky; left: 340px; z-index: 2; box-shadow: 1px 0 0 var(--border); }
+.month-grid thead .sticky-1, .month-grid thead .sticky-2, .month-grid thead .sticky-3 { z-index: 4; background: var(--bg-soft); }
+.month-grid .col-toggle { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.month-grid-min1 { min-width: 140px; }
+.month-grid-min2 { min-width: 200px; }
+.month-grid-min3 { min-width: 160px; }
+
 .event-tabs { display: flex; gap: 4px; margin-bottom: 16px; border-bottom: 1px solid var(--border); padding: 0; }
 .event-tabs button { padding: 8px 14px; border: 0; background: transparent; color: var(--text-soft); border-bottom: 2px solid transparent; transition: all var(--transition); }
 .event-tabs button.active { color: var(--accent); border-bottom-color: var(--accent); }
@@ -291,6 +308,63 @@ function todayStr() { return new Date().toISOString().slice(0,10); }
 function parseDate(s) { if (!s) return null; const d = new Date(s); return isNaN(d) ? null : d; }
 function daysBetween(a,b) { return Math.round((b - a)/(1000*60*60*24)); }
 
+// Seleccion en lote para tabla de pendientes.
+const BulkSel = {
+  _set: new Set(),
+  add(id) { if (id) this._set.add(String(id)); },
+  remove(id) { this._set.delete(String(id)); },
+  has(id) { return this._set.has(String(id)); },
+  toArray() { return Array.from(this._set); },
+  size() { return this._set.size; },
+  clear() { this._set.clear(); }
+};
+
+// Modal de confirmacion in-app (reemplaza confirm() del navegador).
+function showConfirm(msg, opts) {
+  opts = opts || {};
+  return new Promise(resolve => {
+    const okLabel = opts.okLabel || "Confirmar";
+    const cancelLabel = opts.cancelLabel || "Cancelar";
+    const title = opts.title || "Confirmar accion";
+    const body = `<div style="font-size:14px;">${escapeHtml(msg)}</div>`;
+    const footer = `<button class="btn" id="__confirm-cancel">${escapeHtml(cancelLabel)}</button><button class="btn ${opts.danger?"danger":"primary"}" id="__confirm-ok">${escapeHtml(okLabel)}</button>`;
+    openModal(title, body, footer, true);
+    document.getElementById("__confirm-cancel").onclick = () => { closeModal(); resolve(false); };
+    document.getElementById("__confirm-ok").onclick = () => { closeModal(); resolve(true); };
+  });
+}
+
+function updateBulkBar() {
+  const bar = document.getElementById("pend-bulk-bar");
+  const lbl = document.getElementById("pend-bulk-count");
+  if (!bar || !lbl) return;
+  const n = BulkSel.size();
+  bar.style.display = n > 0 ? "flex" : "none";
+  lbl.textContent = n + " pendiente" + (n===1?"":"s") + " seleccionado" + (n===1?"":"s");
+}
+
+async function bulkUpdate(estado) {
+  const ids = BulkSel.toArray();
+  if (!ids.length) { toast("Sin seleccion", "warn"); return; }
+  const ok = await showConfirm("Marcar " + ids.length + " pendiente(s) como '" + estado + "'?", { okLabel: "Aplicar", danger: estado === "ignorado" });
+  if (!ok) return;
+  try {
+    const r = await apiPost("bulkUpdatePendientes", { ids, patch: { estado } });
+    console.log("[PMP] bulkUpdatePendientes respuesta:", r);
+    const count = (r && typeof r.count === "number") ? r.count : 0;
+    if (count === 0) {
+      toast("0 pendientes actualizados (revisar IDs)", "warn");
+    } else {
+      toast(count + " pendientes actualizados", "success");
+    }
+    BulkSel.clear(); // limpiar ANTES de recargar para que el re-render reinicie checkboxes
+    await reloadAll();
+  } catch (e) {
+    console.error("[PMP] bulkUpdate error:", e);
+    toast("Error: " + e.message, "error");
+  }
+}
+
 // ===================== Persistencia config =====================
 
 function loadConfig() {
@@ -304,12 +378,27 @@ function hasConfig() { return State.config && State.config.sheetId && State.conf
 
 // ===================== Capa de comunicacion =====================
 
+const API_TIMEOUT_MS = 30000;
+
+function withTimeout(fetchFn, ms) {
+  // Envuelve un fetch con AbortController. Si el backend cuelga, lanza error claro.
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), ms);
+  return fetchFn(ctl.signal).finally(() => clearTimeout(t));
+}
+
 async function apiGet(action, params) {
   if (!hasConfig()) throw new Error("Sin configuracion");
   const url = new URL(State.config.scriptUrl);
   url.searchParams.set("action", action);
   if (params) for (const k in params) url.searchParams.set(k, params[k]);
-  const res = await fetch(url.toString(), { method: "GET" });
+  let res;
+  try {
+    res = await withTimeout(signal => fetch(url.toString(), { method: "GET", signal }), API_TIMEOUT_MS);
+  } catch (e) {
+    if (e.name === "AbortError") throw new Error("Timeout (" + (API_TIMEOUT_MS/1000) + "s) en " + action);
+    throw e;
+  }
   if (!res.ok) throw new Error("HTTP " + res.status);
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || "Error backend");
@@ -319,12 +408,19 @@ async function apiGet(action, params) {
 async function apiPost(action, body) {
   if (!hasConfig()) throw new Error("Sin configuracion");
   const payload = Object.assign({ action }, body || {});
-  const res = await fetch(State.config.scriptUrl, {
-    method: "POST",
-    headers: { "Content-Type": "text/plain;charset=utf-8" },
-    body: JSON.stringify(payload),
-    redirect: "follow"
-  });
+  let res;
+  try {
+    res = await withTimeout(signal => fetch(State.config.scriptUrl, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(payload),
+      redirect: "follow",
+      signal
+    }), API_TIMEOUT_MS);
+  } catch (e) {
+    if (e.name === "AbortError") throw new Error("Timeout (" + (API_TIMEOUT_MS/1000) + "s) en " + action);
+    throw e;
+  }
   if (!res.ok) throw new Error("HTTP " + res.status);
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || "Error backend");
@@ -414,10 +510,11 @@ function parseMaestro(arrayBuffer) {
       const rawId = idxs.id >= 0 ? normStr(row[idxs.id]) : "";
       const vida = idxs.vida >= 0 ? normStr(row[idxs.vida]) : "";
       const equipoNom = idxs.equipo >= 0 ? normStr(row[idxs.equipo]) : "";
-      let equipo_id = rawId;
+      const invNum = idxs.inventario >= 0 ? normStr(row[idxs.inventario]) : "";
+      const serNum = idxs.serie >= 0 ? normStr(row[idxs.serie]) : "";
+      let equipo_id = makeStableId(rawId, invNum, serNum, equipoNom, "pmp_" + (r + 1));
       let es_slot_disponible = false;
-      if (!equipo_id) {
-        equipo_id = "slot_pmp_" + (r + 1);
+      if (!rawId) {
         es_slot_disponible = (vida.toLowerCase() === "disponible") || !equipoNom;
       }
       if (vida.toLowerCase() === "disponible") es_slot_disponible = true;
@@ -456,29 +553,61 @@ function parseMaestro(arrayBuffer) {
   if (regName) {
     const sh = wb.Sheets[regName];
     const rows = XLSX.utils.sheet_to_json(sh, { header: 1, defval: "" });
-    const headerRow = findHeaderRow(rows, ["id","equipo","serie"]);
-    // los meses en registro tienen sub-cabeceras P/R en la fila siguiente
+    // Buscamos la fila que tenga abreviaciones de mes (Ene/Feb/...) y/o "ID" / "Equipo".
+    const headerRow = findHeaderRowRegistro(rows);
+    // sub: fila debajo con P/R (y posiblemente nombres de identificacion segun el layout real).
     const headers = rows[headerRow] || [];
     const subHeaders = rows[headerRow + 1] || [];
 
+    // Algunas hojas tienen los meses (abreviados o completos) en `headers` y los
+    // nombres de identificacion (ID, Inventario, etc.) tambien en `headers`. Otras
+    // hojas (como la real 2026) ponen los meses en `headers` (fila 6) y los nombres
+    // de identificacion + sub-headers P/R en la *misma* fila siguiente (`subHeaders`).
+    // Para tolerar ambos casos, construimos una vista combinada para los nombres de
+    // identificacion: por cada columna tomamos el primer valor no vacio entre
+    // header principal y sub-header.
+    const subHasPR = subHeaders.some(c => /^(P|R)$/i.test(normStr(c)));
+    const combinedIdHeaders = headers.map((h, i) => {
+      const main = normStr(h);
+      const sub = normStr(subHeaders[i] || "");
+      if (subHasPR) {
+        // En esta variante, los nombres de identificacion estan en subHeaders
+        // (excepto donde sub vale P o R, que es info del mes y no un nombre de col).
+        if (/^(P|R)$/i.test(sub)) return main; // columna de mes (P/R)
+        return sub || main;
+      }
+      return main || sub;
+    });
+
     const idx = {
-      id: colIndexFor(headers, "ID"),
-      inventario: findAny(headers, ["N° Inventario","Inventario"])
+      id: findAny(combinedIdHeaders, ["ID"]),
+      inventario: findAny(combinedIdHeaders, ["N° Inventario","N Inventario","Inventario"]),
+      equipo: findAny(combinedIdHeaders, ["Equipo"]),
+      serie: findAny(combinedIdHeaders, ["Serie","N° Serie"])
     };
 
-    // Para cada mes, ubicar columna donde aparece y consumir las dos siguientes (P y R) o leer subHeaders
+    // Localizar columnas de meses en la fila header principal: aceptar tanto
+    // abreviadas (Ene, Feb, ...) como completas.
     const monthCols = {};
+    const ABREV = ["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"];
     for (let c = 0; c < headers.length; c++) {
-      const h = normStr(headers[c]);
-      const monthIdx = MESES_LABEL.findIndex(m => normStr(m).toLowerCase() === h.toLowerCase());
-      if (monthIdx >= 0) {
+      const h = normStr(headers[c]).toLowerCase();
+      if (!h) continue;
+      let monthIdx = MESES_LABEL.findIndex(m => normStr(m).toLowerCase() === h);
+      if (monthIdx < 0) monthIdx = ABREV.findIndex(m => m.toLowerCase() === h);
+      // tambien aceptar abreviacion seguida por puntuacion (ej. "Ene.")
+      if (monthIdx < 0) {
+        const clean = h.replace(/[^a-zñáéíóú]/gi,"").slice(0,3);
+        monthIdx = ABREV.findIndex(m => m.toLowerCase() === clean);
+      }
+      if (monthIdx >= 0 && monthCols[monthIdx] === undefined) {
         monthCols[monthIdx] = { col: c };
       }
     }
-    // determinar columnas P y R para cada mes
+
+    // Asignar columnas P/R para cada mes basandose en subHeaders.
     for (const k in monthCols) {
       const c = monthCols[k].col;
-      // sub-cabeceras P y R en la siguiente fila o las dos columnas siguientes
       const subA = normStr(subHeaders[c]).toUpperCase();
       const subB = normStr(subHeaders[c + 1]).toUpperCase();
       if (subA === "P" && subB === "R") {
@@ -486,18 +615,21 @@ function parseMaestro(arrayBuffer) {
       } else if (subA === "R" && subB === "P") {
         monthCols[k].colR = c; monthCols[k].colP = c + 1;
       } else {
-        // fallback: dos columnas adyacentes
         monthCols[k].colP = c; monthCols[k].colR = c + 1;
       }
     }
 
     const dataStart = headerRow + 2;
+    let matched = 0, unmatched = 0;
     for (let r = dataStart; r < rows.length; r++) {
       const row = rows[r] || [];
       if (row.every(c => normStr(c) === "")) continue;
       const rawId = idx.id >= 0 ? normStr(row[idx.id]) : "";
-      let equipo_id = rawId;
-      if (!equipo_id) equipo_id = "slot_reg_" + (r + 1);
+      const inv = idx.inventario >= 0 ? normStr(row[idx.inventario]) : "";
+      const ser = idx.serie >= 0 ? normStr(row[idx.serie]) : "";
+      const equipoNom = idx.equipo >= 0 ? normStr(row[idx.equipo]) : "";
+      const equipo_id = makeStableId(rawId, inv, ser, equipoNom, "reg_" + (r + 1));
+      if (rawId || inv || ser) matched++; else unmatched++;
 
       for (let m = 0; m < 12; m++) {
         if (!monthCols[m]) continue;
@@ -514,9 +646,26 @@ function parseMaestro(arrayBuffer) {
         });
       }
     }
+    console.log("[PMP] Registro parser: matched=" + matched + " unmatched=" + unmatched + " filas=" + result.registro.length);
   }
 
   return result;
+}
+
+// Busca el header del Registro: fila que tenga al menos 2 meses abreviados o completos.
+function findHeaderRowRegistro(rows) {
+  const ABREV = ["ene","feb","mar","abr","may","jun","jul","ago","sep","oct","nov","dic"];
+  const FULL = MESES_LABEL.map(m => m.toLowerCase());
+  for (let r = 0; r < Math.min(rows.length, 14); r++) {
+    const row = (rows[r] || []).map(c => normStr(c).toLowerCase());
+    let hits = 0;
+    for (const cell of row) {
+      if (!cell) continue;
+      if (ABREV.indexOf(cell) >= 0 || FULL.indexOf(cell) >= 0) hits++;
+    }
+    if (hits >= 2) return r;
+  }
+  return 5; // fila 6 (indice 5) segun spec
 }
 
 function findAny(headers, names) {
@@ -531,6 +680,24 @@ function findAny(headers, names) {
     if (i >= 0) return i;
   }
   return -1;
+}
+
+// Hash determinista corto: usado como fallback si no hay ID en el archivo.
+function hashStr(s) {
+  let h = 0;
+  s = String(s || "");
+  for (let i = 0; i < s.length; i++) { h = ((h << 5) - h) + s.charCodeAt(i); h |= 0; }
+  return Math.abs(h).toString(36);
+}
+
+// ID estable: prioriza el ID del archivo (entero), si no, hash de inv+serie.
+function makeStableId(rawId, n_inventario, serie, equipo, fallbackRow) {
+  const id = normStr(rawId);
+  if (id) return id; // SIEMPRE preferir el ID del archivo cuando exista.
+  const inv = normStr(n_inventario);
+  const ser = normStr(serie);
+  if (inv || ser) return "h_" + hashStr(inv + "|" + ser + "|" + normStr(equipo));
+  return "slot_" + fallbackRow;
 }
 
 // ===================== Diff de cargas =====================
@@ -784,29 +951,75 @@ function renderInicio() {
   `;
 }
 
+// Columnas extra mostradas en Programacion/Resultados (despues de las 3 fijas).
+// Excluye Fam/Observacion/Responsable MP y los calculados PMP/MP-R/MP-RA.
+const COLS_EXTRA = [
+  { key: "n_carpeta", label: "N° Carpeta" },
+  { key: "unidad", label: "Unidad" },
+  { key: "ubicacion", label: "Ubicacion" },
+  { key: "procedencia", label: "Procedencia" },
+  { key: "marca", label: "Marca" },
+  { key: "modelo", label: "Modelo" },
+  { key: "serie", label: "Serie" },
+  { key: "anio_instalacion", label: "Año Instal." },
+  { key: "vida_util_residual", label: "Vida Util" },
+  { key: "clasificacion", label: "Clasificacion" },
+  { key: "enu_baja", label: "ENU/Baja" },
+  { key: "frecuencia_mp", label: "Frecuencia MP" }
+];
+
+function getShowExtra(storageKey) {
+  try { return localStorage.getItem(storageKey) === "1"; } catch (e) { return false; }
+}
+function setShowExtra(storageKey, val) {
+  try { localStorage.setItem(storageKey, val ? "1" : "0"); } catch (e) { /* ignore */ }
+}
+
 function renderProgramacion() {
   if (!State.equipos.length) return emptyState("No hay equipos cargados", "Sube el maestro para comenzar.");
   const progByEq = {};
   for (const p of State.programacion) if (Number(p.anio) === State.anio) progByEq[p.equipo_id] = p;
 
+  const showExtra = getShowExtra("pmp2026_cols_prog");
+  const servicios = uniqueValues(State.equipos.map(e => e.servicio));
+  const f = State._progF || { servicio: "" };
+
+  const filtrados = State.equipos.filter(eq => {
+    if (f.servicio && eq.servicio !== f.servicio) return false;
+    return true;
+  });
+
   return `
-    <div class="table-wrap">
-      <table class="data">
+    <div class="filters">
+      <div class="field"><label>Servicio</label>
+        <select id="prog-servicio"><option value="">Todos</option>
+          ${servicios.map(s => `<option ${f.servicio===s?"selected":""}>${escapeHtml(s)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="col-toggle">
+        <label class="checkbox"><input type="checkbox" id="prog-toggle-extra" ${showExtra?"checked":""}/> Mostrar columnas extra</label>
+      </div>
+    </div>
+    <div class="grid-scroll">
+      <table class="month-grid">
         <thead>
           <tr>
-            <th>Inventario</th><th>Equipo</th><th>Serie</th><th>Servicio</th>
+            <th class="sticky-1 month-grid-min1">N° Inventario</th>
+            <th class="sticky-2 month-grid-min2">Equipo</th>
+            <th class="sticky-3 month-grid-min3">Servicio</th>
+            ${showExtra ? COLS_EXTRA.map(c => `<th>${escapeHtml(c.label)}</th>`).join("") : ""}
             ${MESES_LABEL.map(m => `<th class="month-cell">${m.slice(0,3)}</th>`).join("")}
           </tr>
         </thead>
         <tbody>
-          ${State.equipos.map(eq => {
+          ${filtrados.map(eq => {
             const p = progByEq[eq.equipo_id] || {};
             return `
-              <tr class="clickable" data-equipo-id="${escapeAttr(eq.equipo_id)}">
-                <td>${fmt(eq.n_inventario)}</td>
-                <td>${fmt(eq.equipo)}</td>
-                <td>${fmt(eq.serie)}</td>
-                <td>${fmt(eq.servicio)}</td>
+              <tr>
+                <td class="sticky-1">${fmt(eq.n_inventario)}</td>
+                <td class="sticky-2 clickable" data-equipo-id="${escapeAttr(eq.equipo_id)}">${fmt(eq.equipo)}</td>
+                <td class="sticky-3">${fmt(eq.servicio)}</td>
+                ${showExtra ? COLS_EXTRA.map(c => `<td>${fmt(eq[c.key])}</td>`).join("") : ""}
                 ${MESES.map(m => {
                   const v = normStr(p[m]).toUpperCase();
                   return `<td class="code month-cell ${codeClass(v)}">${v || ""}</td>`;
@@ -830,12 +1043,36 @@ function renderResultados() {
     regByEq[r.equipo_id] = regByEq[r.equipo_id] || {};
     regByEq[r.equipo_id][r.mes] = r;
   }
+  const showExtra = getShowExtra("pmp2026_cols_res");
+  const servicios = uniqueValues(State.equipos.map(e => e.servicio));
+  const f = State._resF || { servicio: "" };
+
+  const filtrados = State.equipos.filter(eq => {
+    if (f.servicio && eq.servicio !== f.servicio) return false;
+    return true;
+  });
+
+  const extraCount = showExtra ? COLS_EXTRA.length : 0;
+
   return `
-    <div class="table-wrap">
-      <table class="data">
+    <div class="filters">
+      <div class="field"><label>Servicio</label>
+        <select id="res-servicio"><option value="">Todos</option>
+          ${servicios.map(s => `<option ${f.servicio===s?"selected":""}>${escapeHtml(s)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="col-toggle">
+        <label class="checkbox"><input type="checkbox" id="res-toggle-extra" ${showExtra?"checked":""}/> Mostrar columnas extra</label>
+      </div>
+    </div>
+    <div class="grid-scroll">
+      <table class="month-grid">
         <thead>
           <tr>
-            <th rowspan="2">Inventario</th><th rowspan="2">Equipo</th>
+            <th class="sticky-1 month-grid-min1" rowspan="2">N° Inventario</th>
+            <th class="sticky-2 month-grid-min2" rowspan="2">Equipo</th>
+            <th class="sticky-3 month-grid-min3" rowspan="2">Servicio</th>
+            ${showExtra ? COLS_EXTRA.map(c => `<th rowspan="2">${escapeHtml(c.label)}</th>`).join("") : ""}
             ${MESES_LABEL.map(m => `<th colspan="2" class="month-cell">${m.slice(0,3)}</th>`).join("")}
           </tr>
           <tr>
@@ -843,12 +1080,14 @@ function renderResultados() {
           </tr>
         </thead>
         <tbody>
-          ${State.equipos.map(eq => {
+          ${filtrados.map(eq => {
             const reg = regByEq[eq.equipo_id] || {};
             return `
-              <tr data-equipo-id="${escapeAttr(eq.equipo_id)}">
-                <td class="clickable">${fmt(eq.n_inventario)}</td>
-                <td class="clickable">${fmt(eq.equipo)}</td>
+              <tr>
+                <td class="sticky-1">${fmt(eq.n_inventario)}</td>
+                <td class="sticky-2 clickable" data-equipo-id="${escapeAttr(eq.equipo_id)}">${fmt(eq.equipo)}</td>
+                <td class="sticky-3">${fmt(eq.servicio)}</td>
+                ${showExtra ? COLS_EXTRA.map(c => `<td>${fmt(eq[c.key])}</td>`).join("") : ""}
                 ${MESES.map((_, i) => {
                   const r = reg[i+1] || {};
                   const p = normStr(r.programacion).toUpperCase();
@@ -1055,14 +1294,24 @@ function renderPendientes() {
         <div class="field"><label>Estado</label><select id="pf-estado"><option value="">Todos</option>${["abierto","en_progreso","resuelto","ignorado"].map(s => `<option ${f.estado===s?"selected":""}>${s}</option>`).join("")}</select></div>
         <div class="field"><label>Mes creacion</label><select id="pf-mes"><option value="">Todos</option>${MESES_LABEL.map((lbl,i) => `<option value="${i+1}" ${String(f.mes)===String(i+1)?"selected":""}>${lbl}</option>`).join("")}</select></div>
       </div>
+      <div id="pend-bulk-bar" style="display:none; align-items:center; gap:10px; padding:10px 12px; background:var(--accent-soft); border-radius:var(--radius-sm); margin-bottom:10px;">
+        <span id="pend-bulk-count" style="flex:1; color:var(--accent); font-weight:500;"></span>
+        <button class="btn primary" id="pend-bulk-mark">Marcar resueltos</button>
+        <button class="btn" id="pend-bulk-ignore">Ignorar</button>
+        <button class="btn ghost" id="pend-bulk-clear">Limpiar seleccion</button>
+      </div>
       ${items.length===0 ? `<div class="empty"><h3>Sin pendientes</h3></div>` : `
       <div class="table-wrap">
         <table class="data">
-          <thead><tr><th>Fecha</th><th>Origen</th><th>Descripcion</th><th>Equipo</th><th>Ejecutor</th><th>Compromiso</th><th>Estado</th><th></th></tr></thead>
+          <thead><tr>
+            <th style="width:28px;"><input type="checkbox" id="pend-bulk-all"/></th>
+            <th>Fecha</th><th>Origen</th><th>Descripcion</th><th>Equipo</th><th>Ejecutor</th><th>Compromiso</th><th>Estado</th><th></th>
+          </tr></thead>
           <tbody>
             ${items.map(p => {
               const eq = State.equipos.find(e => e.equipo_id === p.equipo_id);
               return `<tr>
+                <td><input type="checkbox" class="pend-bulk-chk" data-pid="${escapeAttr(p.pendiente_id)}"/></td>
                 <td>${fmt(p.fecha_creacion)}</td>
                 <td><span class="tag">${fmt(p.origen)}</span></td>
                 <td>${escapeHtml(p.descripcion || "")}</td>
@@ -1623,6 +1872,16 @@ function attachAppEvents() {
     };
   });
 
+  // Filtros Programacion / Resultados
+  const ps = document.getElementById("prog-servicio");
+  if (ps) ps.onchange = () => { State._progF = Object.assign({}, State._progF, { servicio: ps.value }); render(); };
+  const pte = document.getElementById("prog-toggle-extra");
+  if (pte) pte.onchange = () => { setShowExtra("pmp2026_cols_prog", pte.checked); render(); };
+  const rs = document.getElementById("res-servicio");
+  if (rs) rs.onchange = () => { State._resF = Object.assign({}, State._resF, { servicio: rs.value }); render(); };
+  const rte = document.getElementById("res-toggle-extra");
+  if (rte) rte.onchange = () => { setShowExtra("pmp2026_cols_res", rte.checked); render(); };
+
   // Pendientes
   const npb = document.getElementById("btn-new-pendiente");
   if (npb) npb.onclick = openNuevoPendienteForm;
@@ -1638,6 +1897,30 @@ function attachAppEvents() {
     };
   });
   document.querySelectorAll("[data-open-pend]").forEach(b => b.onclick = () => openPendiente(b.dataset.openPend));
+
+  // Bulk pendientes
+  const bulkAll = document.getElementById("pend-bulk-all");
+  if (bulkAll) bulkAll.onchange = () => {
+    document.querySelectorAll(".pend-bulk-chk").forEach(c => {
+      c.checked = bulkAll.checked;
+      if (bulkAll.checked) BulkSel.add(c.dataset.pid); else BulkSel.remove(c.dataset.pid);
+    });
+    updateBulkBar();
+  };
+  document.querySelectorAll(".pend-bulk-chk").forEach(c => {
+    c.checked = BulkSel.has(c.dataset.pid);
+    c.onchange = () => {
+      if (c.checked) BulkSel.add(c.dataset.pid); else BulkSel.remove(c.dataset.pid);
+      updateBulkBar();
+    };
+  });
+  const bMark = document.getElementById("pend-bulk-mark");
+  if (bMark) bMark.onclick = () => bulkUpdate("resuelto");
+  const bIgn = document.getElementById("pend-bulk-ignore");
+  if (bIgn) bIgn.onclick = () => bulkUpdate("ignorado");
+  const bClr = document.getElementById("pend-bulk-clear");
+  if (bClr) bClr.onclick = () => { BulkSel.clear(); render(); };
+  updateBulkBar();
 
   // Busquedas
   ["bus-mode","bus-mes","bus-ej"].forEach(id => {
